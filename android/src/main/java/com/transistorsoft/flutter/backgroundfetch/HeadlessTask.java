@@ -34,11 +34,11 @@ public class HeadlessTask implements MethodChannel.MethodCallHandler, Runnable {
     private static final String METHOD_CHANNEL_NAME             = BackgroundFetchModule.PLUGIN_ID + "/headless";
     private static final String ACTION_INITIALIZED              = "initialized";
     private Context mContext;
-    private static FlutterEngine sBackgroundFlutterEngine;
+    private static volatile FlutterEngine sBackgroundFlutterEngine;
 
     private static final AtomicBoolean sHeadlessTaskRegistered = new AtomicBoolean(false);
 
-    private static MethodChannel sDispatchChannel;
+    private static volatile MethodChannel sDispatchChannel;
 
     private long mRegistrationCallbackId;
     private long mClientCallbackId;
@@ -63,6 +63,10 @@ public class HeadlessTask implements MethodChannel.MethodCallHandler, Runnable {
      * kept the process alive post-termination).
      */
     static synchronized void destroyBackgroundIsolate() {
+        // Clear the registration flag *before* tearing down the channel:
+        // dispatch() gates on this flag, so clearing it last leaves a window
+        // where a queued event sees registered == true and a null channel.
+        sHeadlessTaskRegistered.set(false);
         if (sBackgroundFlutterEngine != null) {
             Log.d(BackgroundFetch.TAG, "[HeadlessTask] destroying background isolate (main engine attaching)");
             sBackgroundFlutterEngine.destroy();
@@ -72,7 +76,6 @@ public class HeadlessTask implements MethodChannel.MethodCallHandler, Runnable {
             sDispatchChannel.setMethodCallHandler(null);
             sDispatchChannel = null;
         }
-        sHeadlessTaskRegistered.set(false);
     }
 
     public HeadlessTask(Context context, BGTask task) {
@@ -116,7 +119,11 @@ public class HeadlessTask implements MethodChannel.MethodCallHandler, Runnable {
             startBackgroundIsolate();
         }
 
-        if (!sHeadlessTaskRegistered.get()) {
+        // Snapshot the channel: destroyBackgroundIsolate() may null it out
+        // while this event is in-flight, which would NPE at invokeMethod().
+        MethodChannel dispatchChannel = sDispatchChannel;
+
+        if (!sHeadlessTaskRegistered.get() || dispatchChannel == null) {
             // Queue up events while background isolate is starting
             Log.d(BackgroundFetch.TAG, "[HeadlessTask] waiting for client to initialize");
             return;
@@ -126,7 +133,7 @@ public class HeadlessTask implements MethodChannel.MethodCallHandler, Runnable {
         try {
             response.put("callbackId", mClientCallbackId);
             response.put("task", mTask.toJson());
-            sDispatchChannel.invokeMethod("", response);
+            dispatchChannel.invokeMethod("", response);
         } catch (JSONException e) {
             BackgroundFetch.getInstance(mContext).finish(mTask.getTaskId());
             Log.e(BackgroundFetch.TAG, e.getMessage());
